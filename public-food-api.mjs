@@ -1,9 +1,12 @@
 import {answerFoodSearch} from './deepseek-search.mjs';
+import {writeProviderMetric} from './provider-monitor.mjs';
+import {cloudModelId} from './deepseek-pro.mjs';
+import {chatHistoryContext, completedChatReceipt, replayChatReceipt} from './chat-history.mjs';
 
 const pagesOrigin = 'https://bruceautumn-gloria.github.io';
 
 // Each bucket stores a salted, hourly digest of the address supplied by the edge.
-async function admitSearch(request, env, now = Date.now()) {
+export async function admitSearch(request, env, now = Date.now()) {
   const db = env.DB;
   const ip = request.headers.get('CF-Connecting-IP') || 'shared';
   if (!db || !env.LOCAL_AUTH_PEPPER) throw new Error('rate_storage');
@@ -12,7 +15,7 @@ async function admitSearch(request, env, now = Date.now()) {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   const client = Array.from(new Uint8Array(hash).slice(0, 16), x=>x.toString(16).padStart(2,'0')).join('');
   const claim = db.prepare(`INSERT INTO dc_food_search_burst (bucket, client, used) VALUES (?, ?, 1)
-    ON CONFLICT(bucket, client) DO UPDATE SET used=used+1 WHERE used < 8`).bind(minute, client);
+    ON CONFLICT(bucket, client) DO UPDATE SET used=dc_food_search_burst.used+1 WHERE dc_food_search_burst.used < 8`).bind(minute, client);
   const [, receipt] = await db.batch([
     db.prepare('DELETE FROM dc_food_search_burst WHERE bucket < ?').bind(minute - 2), claim,
   ]);
@@ -73,17 +76,40 @@ export async function handleFoodSearch(request, env, data, readInput) {
   if (campus!=null && !campusChoices.includes(campus) || !validFilterMap(filters) || !validFilterMap(previousConstraints) ||
       webSearch!=null && typeof webSearch!=='boolean' || thinking!=null && typeof thinking!=='boolean')
     return reply(400,'校区、筛选条件或搜索选项格式无效。');
+  let historyContext;
+  try {
+    historyContext=await chatHistoryContext(request,env,input,prompt,{kind:'food',thinking:thinking===true,search:webSearch!==false});
+  } catch (err) {
+    const status=[400,403,409].includes(err?.status)?err.status:503;
+    return reply(status,status===503?'暂时无法读取对话记录，请稍后重试。':'会话或回合标识无效、无权访问或与原提问不一致。');
+  }
+  if (historyContext?.setCookie) headers.set('Set-Cookie',historyContext.setCookie);
+  const prior=replayChatReceipt(historyContext);
+  if (prior) return Response.json(prior,{headers});
   try {
     if (!await admitSearch(request, env)) {
       headers.set('Retry-After', '60');
       return reply(429, '提问太密集，请稍等一分钟再试。');
     }
   } catch { return reply(503, '搜索服务暂时不可用，请稍后重试。'); }
+  // A planning/selection pair is one metered request. Never send prompts, answers,
+  // chosen records, user identifiers or preference labels to the usage table.
+  let started=null,usage,code='ok';
   try {
-    const result = await answerFoodSearch({...data, prompt, history, env, campus, filters, previousConstraints, webSearch, thinking, favorites, preferredTags});
-    return Response.json(result, {headers});
+    let result;
+    try {
+      result=await answerFoodSearch({...data,signal:request.signal,siteOrigin:new URL(request.url).origin,
+        prompt,history,env,campus,filters,previousConstraints,webSearch,thinking,favorites,preferredTags,
+        onProviderStart:()=>{started=Date.now();},onUsage:value=>{usage=value;},onProviderFailure:value=>{code=value;}});
+    } catch (error) {
+      code=request.signal.aborted?'deepseek_aborted':'deepseek_upstream';
+      throw error;
+    } finally {
+      if(started!==null)await writeProviderMetric(env.DB,cloudModelId,code,Date.now()-started,usage);
+    }
+    return Response.json(await completedChatReceipt(historyContext,result), {headers});
   } catch (e) {
-    const safe = [400, 402, 422, 429, 502, 503, 504].includes(e?.status);
+    const safe = [400, 402, 408, 422, 429, 502, 503, 504].includes(e?.status);
     return reply(safe ? e.status : 502, safe ? e.message : 'DeepSeek 暂时无法完成搜索，请重试。');
   }
 }
@@ -95,8 +121,8 @@ export function menuEvidence(request, catalog) {
   const id = new URL(request.url).searchParams.get('id');
   const row = catalog.find(r => r.id === id);
   if (!row) return new Response('未找到这条菜单记录。',{status:404});
-  const price = typeof row.price === 'number' ? '¥' + row.price + (row.unit ? '／'+row.unit : '') : '未记录';
-  const fields = [['食堂',row.campus+' · '+row.place],['采集来源',row.source],['记录日期',row.updated],['记录价格',price],['供应时段',(row.meals || []).join('、')]];
-  const content = '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+escapeHTML(row.name)+' · 大川小食菜单记录</title><style>body{margin:0;background:#f6f7f3;color:#1e3428;font:17px/1.7 system-ui,sans-serif}main{box-sizing:border-box;width:min(100%,38rem);margin:8vh auto;padding:2rem}a{color:#265943}dt{color:#59695f}dd{margin:0 0 1rem;font-weight:600}small{color:#59695f}</style><main><a href="/">大川小食</a><h1>'+escapeHTML(row.name)+'</h1><dl>'+fields.map(([k,v])=>'<dt>'+escapeHTML(k)+'</dt><dd>'+escapeHTML(v || '未记录')+'</dd>').join('')+'</dl><small>校内菜单采集记录。当天供应和售价以窗口为准。</small></main></html>';
+  const price = !row.referenceOnly && typeof row.price === 'number' ? '¥' + row.price + (row.unit ? '／'+row.unit : '') : '未记录';
+  const fields = [['地点',[row.campus,row.scope,row.place].filter(Boolean).join(' · ')],['采集来源',row.source],['记录日期',row.updated],['记录价格',price],['供应时段',(row.meals || []).join('、')]];
+  const content = '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+escapeHTML(row.name)+' · 大川小食菜单记录</title><style>body{margin:0;background:#f6f7f3;color:#1e3428;font:17px/1.7 system-ui,sans-serif}main{box-sizing:border-box;width:min(100%,38rem);margin:8vh auto;padding:2rem}a{color:#265943}dt{color:#59695f}dd{margin:0 0 1rem;font-weight:600}small{color:#59695f}</style><main><a href="/">大川小食</a><h1>'+escapeHTML(row.name)+'</h1><dl>'+fields.map(([k,v])=>'<dt>'+escapeHTML(k)+'</dt><dd>'+escapeHTML(v || '未记录')+'</dd>').join('')+'</dl><small>菜单采集记录，仅作参考。当天供应和售价以窗口或门店为准。</small></main></html>';
   return new Response(request.method==='HEAD'?null:content,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-cache','X-Content-Type-Options':'nosniff'}});
 }

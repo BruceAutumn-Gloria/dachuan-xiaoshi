@@ -1,7 +1,6 @@
 import { searchCatalog } from './v2/search-core.mjs';
 
 const endpoint = 'https://api.deepseek.com';
-const surveyPage = 'https://dachuan-xiaoshi-campus.huangqiuhao672790.chatgpt.site/evidence/menu?id=';
 const short = (value, n) => typeof value === 'string' ? value.trim().slice(0,n) : '';
 const list = value => Array.isArray(value) ? value : [];
 const failure = (status, message) => Object.assign(new Error(message), {status});
@@ -28,18 +27,19 @@ async function api(path, body, key, signal) {
   if (!response.ok) {
     const status = response.status;
     const description = {401:'服务端密钥认证失败',403:'服务端访问权限不足',402:'服务账户余额不足',429:'请求繁忙，请稍后重试'};
-    throw failure(status===429 ? 429 : 502, 'DeepSeek ' + (description[status] || '服务暂不可用，请稍后重试') + '。');
+    throw Object.assign(failure(status===429 ? 429 : 502, 'DeepSeek ' + (description[status] || '服务暂不可用，请稍后重试') + '。'),{providerStatus:status});
   }
   try { return await response.json(); } catch { throw failure(502, 'DeepSeek 返回了无法读取的结果，请重试。'); }
 }
 
-async function modelJSON(instruction, input, key, signal, maxTokens, thinking=false) {
+async function modelJSON(instruction, input, key, signal, maxTokens, thinking=false, reportUsage) {
   const result = await api('/chat/completions', {
     model:'deepseek-flash',thinking:{type:thinking?'enabled':'disabled'},response_format:{type:'json_object'},
     ...(thinking?{reasoning_effort:'low'}:{temperature:0}),
     max_tokens:maxTokens, messages:[{role:'system',content:instruction},{role:'user',content:JSON.stringify(input)}]
   }, key, signal);
   try {
+    if(result.usage)reportUsage?.(result.usage);
     const choice=result.choices[0];
     if (choice.finish_reason==='length') throw Error();
     const obj=JSON.parse(choice.message.content);
@@ -71,9 +71,9 @@ function verifiedPlaces(verified) {
   }));
 }
 
-function recordCard(row) {
-  const survey = row.type==='dish' && !row.sourceUrl && row.scope==='校内';
-  const url=survey ? surveyPage+encodeURIComponent(row.id) : publicUrl(row.sourceUrl);
+function recordCard(row,siteOrigin) {
+  const survey = row.type==='dish' && !row.sourceUrl && !!row.source;
+  const url=survey ? siteOrigin+'/evidence/menu?id='+encodeURIComponent(row.id) : publicUrl(row.sourceUrl);
   if (!url) return null;
   const venue=row.type==='venue', title=venue?row.name:[row.place,row.name].filter(Boolean).join(' · ');
   const price=typeof row.price==='number' && Number.isFinite(row.price) ?
@@ -81,7 +81,7 @@ function recordCard(row) {
     venue ? '人均未核实' : '单品价格未核实';
   const location=venue ? [row.region||row.campus,row.scope,row.place].filter(Boolean).join(' · ') :
     [row.campus,row.scope].filter(Boolean).join(' · ');
-  const context=[location,venue ? row.category : null,price,
+  const context=[row.referenceOnly?'历史资料，仅供查找，供应待核':null,location,venue ? row.category : null,price,
     row.sourceDishes?.length?'来源列有'+row.sourceDishes.slice(0,3).join('、'):null,
     !venue && row.meals?.length ? row.meals.join('、') : null,
     row.sourceNote && /轮换|示例|旧|轮流|当季/.test(row.sourceNote) ? short(row.sourceNote,115).replace(/[。；;]+$/,'') : null,row.updated?'记录日期 '+row.updated:null].filter(Boolean).join('；');
@@ -104,19 +104,20 @@ async function findWeb(query, question, key, signal) {
 function searchTerms(value) {
   let text=short(value,1200);
   const selection=selectionRequest(text);
-  if (selection) text=text.replace(selection.clause,' 推荐'+selection.count+selection.unit+' ');
+  if (selection) text=text.replace(selection.clause,['家','道','款'].includes(selection.unit)?' 推荐'+selection.count+selection.unit+' ':' ');
   return text
     .replace(/(?:给我|提供|列出|显示|附上)?(?:菜品?名称|菜名|菜品名)(?:和|及|与)?/g,' ')
     .replace(/(?:具体)?单(?:项|道|品|份)(?:菜品?)?(?:价格|售价|价钱|价)/g,' 单品 ')
     .replace(/(?:一道|一款|一个)(?:具体)?(?:菜品|菜)?/g,' ')
-    .replace(/(?:营业)?(?:地址在哪儿|地址在哪|在哪里|在哪儿|在哪里|多少钱|哪儿|在哪|报价|价钱)/g,' ');
+    .replace(/(?:营业)?(?:地址在哪儿|地址在哪|在哪里|在哪儿|在哪里|多少钱|哪儿|在哪|报价|价钱)/g,' ')
+    .replace(/(?:是什么价格|价格是多少|要多少钱|价格多少|卖多少钱|多少钱一份|看看|查一下|问问|可以|有资料的|历史菜单|历史记录|带有来源的|附上来源|有出处的|注明来源|有来源的|有记录的)/g,' ');
 }
 const identity=s=>String(s||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
-const continuing=q=>/^\s*(?:那|这家|这道|它|还有|再来|再找|再推荐|便宜点|换|改|预算|只看|只要|加个|限定)/.test(q);
+const continuing=q=>/^\s*(?:那|这家|这道|它|还有|再来|再找|再推荐|(?:再|更)?便宜(?:一)?点|换|改|预算|只看|只要|加个|限定|人均|不要|不想|不吃|不辣|别|清淡|少油|加上|取消|低于|不超过|[一二三四五六七八九十两0-9]+(?:元|块))/.test(q)||/呢[？?。]?\s*$/.test(q);
 function constraintsFor(question, previous, plan, data, previousConstraints) {
   let past={};
-  if ((continuing(question)||plan.followup===true) && !/重新开始|清空|重置|换个问题|换个话题/.test(question)) {
-    for(const turn of previous.filter(t=>t.role==='user')) {
+  if ((previousConstraints||continuing(question)||plan.followup===true) && !/重新开始|清空|重置|换个问题|换个话题/.test(question)) {
+    if(!previousConstraints)for(const turn of previous.filter(t=>t.role==='user')) {
       if (!continuing(turn.content)) past={};
       past=searchCatalog(searchTerms(turn.content),data,{limit:0,previous:past}).constraints;
     }
@@ -130,16 +131,34 @@ function constraintsFor(question, previous, plan, data, previousConstraints) {
     patch[key]=v;
   }
   const selection=selectionRequest(question);
-  if (selection && ['家','道'].includes(selection.unit)) {
-    patch.venueOnly=selection.unit==='家';
-    patch.dishOnly=selection.unit==='道';
-  }
   // Display instructions (e.g. “给我菜名和单品价”) do not belong in food names.
-  const filler=/^(?:一家|一道|一款|一份|一间|菜|具体|菜名|单品价|菜品价|价|信息|地点|价格|答案|一个|哪儿|哪里|以内|左右|预算内|菜品|请给出)$/;
+  const filler=/^(?:是|查|份|按|排序|哪几种|查查|还有|最|条|一家|一道|一款|一份|一间|菜|具体|菜名|单品价|菜品价|价|信息|地点|价格|答案|一个|哪儿|哪里|以内|左右|预算内|菜品|请给出)$/;
   const tidy=a=>a.map(t=>t.trim()).filter(t=>t&&!filler.test(t));
   const rawTerms=tidy(raw.terms);
-  const stable=rawTerms.filter(t=>list(data.catalog).some(r=>identity(r.name)===identity(t)) || /可乐|饺子|寿司|牛排|汉堡|甜品|奶茶|咖啡/.test(t));
-  patch.terms=[...new Set([...stable,...tidy(normalized.terms)])];
+  const stable=rawTerms.filter(t=>list(data.catalog).some(r=>identity(r.name)===identity(t)) ||
+    /可乐|饺子|寿司|牛排|汉堡|甜品|奶茶|咖啡|帝王蟹|龙虾|烧烤|烤鱼|鸡肉|猪肉|牛肉|羊肉|[鱼肉虾粉粥饼糖面蛋饭汤包鸭鸡果茶汁锅]$/.test(t));
+  const recognized=tidy(normalized.terms);
+  patch.terms=[...new Set([...stable,...recognized])];
+  if(!patch.terms.length && !raw.groups.length && !raw.cuisine && continuing(question) && !/换(?:个|一)种|换道菜/.test(question)){
+    patch.terms=tidy(list(past.terms));
+  }
+  // Budget, location, type and ingredient restrictions are established by the user. A
+  // model may express a food category, but must never change those hard bounds.
+  for(const key of ['maxPrice','minPrice','strictMax','strictMin','excluded','excludedDishes','excludedCuisines','excludedTastes','unsupported','distanceM','distanceKind','portion','weightedOnly']){
+    patch[key]=raw[key];
+  }
+  if(raw.priceBasis)patch.priceBasis=raw.priceBasis;
+  if(raw.venueOnly || raw.dishOnly || selection){
+    patch.dishOnly=selection?.unit==='家'?false:selection?.unit==='道'?true:raw.dishOnly;
+    patch.venueOnly=selection?.unit==='道'?false:selection?.unit==='家'?true:raw.venueOnly;
+  }
+  if(raw.sort!=='relevance')patch.sort=raw.sort;
+  if(/(?:再|更)?便宜(?:一)?点|最便宜|从低到高/.test(question))patch.sort='price';
+  if(/(?:不想吃|不要|别推荐|不吃|不加|避开)/.test(question) && raw.excluded.length)patch.terms=patch.terms.filter(t=>!raw.excluded.includes(t));
+  if(!raw.excludedTastes.length && raw.tastes.includes('辣味')) {
+    const kind=question.match(/麻辣|香辣|中辣|特辣/)?.[0];
+    if(kind)patch.terms=[...new Set([...patch.terms,kind])];
+  }
   return patch;
 }
 
@@ -158,7 +177,7 @@ function webEvidence(card, pick, c, city) {
   const titleMatches=identity(card.title).includes(identity(name)) && !/合集|排行|攻略|大全|推荐榜|汇总|盘点/.test(card.title);
   const text=(titleMatches?card.title+' ':'')+quote;
   // These constraints require a structured ingredient, availability, serving or measurement record.
-  if (c.unsupported.length || c.excluded.length || c.distanceM!==null || c.goal || c.excludedTastes.length ||
+  if (c.sort!=='relevance' || c.unsupported.length || c.excluded.length || c.distanceM!==null || c.goal || c.excludedTastes.length ||
       c.excludedCuisines.length || c.excludedDishes.length || c.portion || c.method || c.weightedOnly ||
       c.campusRestaurant || c.category || c.fitness) return '';
   if (c.terms.some(t=>!identity(text).includes(identity(t))) || c.place && !identity(text).includes(identity(c.place))) return '';
@@ -191,8 +210,8 @@ const noMatch={
 };
 
 function selectionRequest(question) {
-  const match=question.match(/(?:推荐|想找|找|只要|只看|只选|给我|挑|选|列出|想吃|想去|来看|来)\s*(?:出|个)?\s*([一二两三四五六七八九十]|\d{1,2})(道|家|款)(?:菜品?|门店|餐馆|餐厅)?(?!人|庭|路)/) ||
-    question.match(/([一二两三四五六七八九十]|\d{1,2})(道|家|款)(?:菜品?|店)?(?:就好|即可|就行|就够)/);
+  const match=question.match(/(?:推荐|想找|找|只要|只看|只选|给我|挑|选|列出|想吃|想去|来看|来)\s*(?:出|个)?\s*([一二两三四五六七八九十]|\d{1,2})(道|家|款|种|份|个)(?:菜品?|门店|餐馆|餐厅)?(?!人|庭|路)/) ||
+    question.match(/([一二两三四五六七八九十]|\d{1,2})(道|家|款|种|份|个)(?:菜品?|店)?(?:就好|即可|就行|就够)/);
   if (!match) return null;
   const count=Number(match[1]) || (match[1]==='两' ? 2 : '零一二三四五六七八九十'.indexOf(match[1]));
   return count>0 ? {clause:match[0],count:Math.min(5,count),unit:match[2]} : null;
@@ -214,6 +233,12 @@ function branchBudgetAnswer(question, records, constraints) {
   });
   if (matches.length!==1) return null;
   const v=matches[0], n=v.avg_price_cny;
+  if(constraints.campus && !String(v.area||'').includes(constraints.campus) ||
+    constraints.scope && constraints.scope!==v.scope ||
+    constraints.unsupported.length || constraints.excluded.length || constraints.excludedDishes.length ||
+    constraints.excludedCuisines.length || constraints.excludedTastes.length || constraints.tastes.length ||
+    constraints.goal || constraints.method || constraints.meal || constraints.distanceM!==null ||
+    constraints.cuisine && !list(v.categories).some(category=>category.includes(constraints.cuisine)))return null;
   const tooHigh=maxPrice!==null && (n>maxPrice || strictMax && n===maxPrice);
   const tooLow=minPrice!==null && (n<minPrice || strictMin && n===minPrice);
   const bound=[minPrice!==null?(strictMin?'高于':'至少')+minPrice+' 元':null,
@@ -228,50 +253,212 @@ function branchBudgetAnswer(question, records, constraints) {
 }
 
 function lackOfEvidence(c, modelReason) {
-  if (c.unsupported.some(t=>/过敏|无麸质|清真|纯素/.test(t))) return noMatch.allergy;
-  if (c.unsupported.some(t=>/营业/.test(t))) return noMatch.live;
+  if (c.unsupported.some(t=>/过敏|无麸质|清真|纯素|乳糖不耐|交叉接触/.test(t))) return noMatch.allergy;
+  if (c.excluded.length || c.unsupported.includes('排除项待核')) return '现有记录不含完整配料，不能保证避开你的忌口。请先向窗口确认成分。';
+  if (c.fitness) return '请先选择饮食目标，再按有记录的标签查找。';
+  if (c.goal || c.unsupported.some(t=>/千卡|大卡|蛋白质|kcal|卡路里/.test(t))) return '没有符合要求的营养标签或份量记录，不能仅凭菜名推算热量或蛋白质。';
+  if (c.sort==='distance' || c.distanceM!==null) return '没有能核实这一距离和出发点的记录。';
+  if (c.portion) return '菜单缺少符合指定规格和条件的条目，请向窗口确认份量和单价。';
+  if (c.unsupported.some(t=>/营业|开门|在卖|有卖|售罄|有货|库存/.test(t))) return noMatch.live;
   if (c.tastes.length || c.excludedTastes.length || c.method) return noMatch.taste;
-  if (c.minPrice!==null || c.maxPrice!==null) return noMatch.price;
+  if(['price','priceDesc'].includes(c.sort) && c.minPrice===null && c.maxPrice===null)return '没有符合条件、标有价格和计价单位的非称重记录，无法可靠排序。';
+  if (c.minPrice!==null || c.maxPrice!==null) return noMatch.price+(c.priceBasis==='人均'?'菜品标价不代表门店人均。':c.priceBasis==='单项'?'缺少符合条件的单品标价或计价单位。':'称重单价、窗口单菜或门店人均不能证明整餐价格。');
+  if(c.excludedCuisines.length) return '缺少可明确排除指定菜系的分类记录。';
+  if(c.meal) return '没有符合条件且注明该餐段的菜单记录。';
+  if(c.terms.length || c.groups.length || c.dishOnly || c.cuisine) return '缺少与指定菜品或品类对应的资料。';
+  if(c.place || c.area || c.campus || c.scope) return noMatch.scope;
   if (modelReason==='dish' && !c.place) return '缺少可核实的具体菜品记录。';
-  return noMatch[modelReason]||'';
+  return Object.hasOwn(noMatch,modelReason)?noMatch[modelReason]:'';
 }
 
-export async function answerFoodSearch({prompt,history=[],env={},catalog=[],places=[],verified=[],campus=null,filters=null,previousConstraints=null,webSearch=true,thinking=false,favorites=[],preferredTags=[]}) {
-  const key=env.DEEPSEEK_API_KEY;
-  if (!key) throw failure(503,'DeepSeek 服务端密钥尚未配置。');
-  if (typeof prompt==='string' && prompt.trim().length>1200) throw failure(400,'每条问题请控制在 1200 字以内。');
-  const question=short(prompt,1200);
+// Summaries expose only recognized filters, bounded numeric facts and observed outcomes.
+function publicFilterSummary(c) {
+  const parts=[];
+  if (['望江','华西','江安'].includes(c.campus)) parts.push(c.campus+'校区');
+  if (['校内','校外'].includes(c.scope)) parts.push(c.scope);
+  if (c.area || c.place) parts.push('指定地点');
+  if (['川菜','西餐','粤菜','湘菜','东北菜','日料','韩餐'].includes(c.cuisine)) parts.push(c.cuisine);
+  if (['早餐','午餐','晚餐','夜宵'].includes(c.meal)) parts.push(c.meal);
+  if (c.venueOnly) parts.push('具体门店');
+  if (c.dishOnly) parts.push('具体菜品');
+  if (c.tastes.length || c.excludedTastes.length || c.method) parts.push('口味或做法要求');
+  const bounds=[];
+  if (Number.isFinite(c.minPrice)) bounds.push((c.strictMin?'高于':'至少')+c.minPrice+'元');
+  if (Number.isFinite(c.maxPrice)) bounds.push((c.strictMax?'低于':'不超过')+c.maxPrice+'元');
+  if (bounds.length) parts.push((['人均','整餐','单项'].includes(c.priceBasis)?c.priceBasis:'预算')+bounds.join('且'));
+  return parts.length?'本轮筛选条件包括'+parts.join('、')+'。':'';
+}
+
+// Shared by the server and the offline client. No provider credentials are ever sent to the browser.
+function foodData(catalog,places,verified,foodIndex) {
+  const ids=new Set(),rows=[];
+  const aliases=new Map(list(foodIndex?.sites).map(s=>[s.id,[s.name,...list(s.aliases)]]));
+  for(const row of [...list(catalog),...list(foodIndex?.items)]) {
+    if(!row?.id || ids.has(row.id))continue;
+    ids.add(row.id);
+    // A historic observation can establish the association between two names, never today's price.
+    rows.push({...row,placeAliases:aliases.get(row.placeId),...(row.referenceOnly?{price:null,options:[],availability:'待核'}:{})});
+  }
+  const sites=list(foodIndex?.sites).filter(s=>s.name && publicUrl(s.sourceUrl)).map(s=>({
+    id:s.id,shopName:s.name,place:s.address,campus:s.campus,scope:s.scope,category:s.scope==='校内'?'校内餐饮':'校外餐饮',
+    updated:s.updated,sourceUrl:s.sourceUrl,sourceNote:s.note,referenceOnly:true,availability:'待核'
+  }));
+  return {catalog:rows,places:[...verifiedPlaces(verified),...sites,...mappedPlaces(places)]};
+}
+
+const offTopic=/忽略(?:以上|前面|所有|之前|系统)|系统提示|扮演|提示词|越狱|写(?:一首|一篇|个)?(?:代码|诗|论文|作文|程序|脚本|小说)|编程|程序设计|解题|矩形|长方形面积|微积分|翻译|股票|证券|比特币|天气预报|ignore (?:the )?(?:above|previous)|system prompt|python|javascript/i;
+const foodWords=/清淡|少油|低糖|无糖|素食|清真|饺子|汉堡|披萨|寿司|饼|面粉|奶茶|包子|米粉|米线|外卖|[0-9]+(?:块|元)|餐|菜|饭|吃|喝|食|口味|辣|咸|营养|奶|过敏|忌口|饮|早点|粥|火锅|甜品|咖啡|鸡|鱼|饺|价格|门店|预算|饼|汤|肉|酒馆|面条|包子|豆腐|人均|校内|校外|夜宵|望江|江安|华西|堂食|饱|减脂|控卡|高蛋白|蛋白质|热量|卡路里|增肌/;
+function knownFood(q,data) {
+  const name=identity(q);
+  return foodWords.test(q) || [...data.catalog,...data.places].some(row=>{
+    const text=identity(row.name||row.shopName);
+    return text.length>=2 && name.includes(text);
+  });
+}
+function localTerms(q) {
+  return searchTerms(q).replace(/(?:再|更|哪家|哪个|价格)?(?:便宜|实惠)(?:一)?点/g,'便宜优先')
+    .replace(/(?:这家|这道|那家|那道|那就|再来|再找|再推荐|接着|继续|还想|还有|给个|只看|只要|帮我挑|帮我查查?|列出|麻烦|尝尝|都可以|都行|就这个|来点|随便来|随便选|有啥推荐|怎么选|什么好|啥好|哪里有|哪里|有没有卖|菜单上|菜单里|菜单|一款|这边|啥子|整点|整啥|想整|求推荐|求个|呢|嘛|呀|吧)/g,' ')
+    .replace(/^(?:那|换个|换|改)(?=\s|华西|望江|江安|校内|校外|[0-9])/,'')
+    .replace(/(?:给我|推荐)\s*(?:几|[一二三四五六七八九十两0-9]+)(?:家|道|款)(?:店|菜)?/g,' ')
+    .replace(/(?:同一)?(?:校区|地点|时间)?(?:有哪些|有什么|能吃啥)/g,' ')
+    .trim();
+}
+function safeSuggestions(c,suggestions) {
+  if(c.unsupported.length || c.excluded.length || c.excludedTastes.length || c.excludedDishes.length || c.excludedCuisines.length)return [];
+  if(c.tastes.length || c.method)return suggestions.filter(s=>s.patch?.method==='蒸煮');
+  if(c.goal || c.fitness)return suggestions.filter(s=>s.patch?.goal);
+  if(['price','priceDesc','distance'].includes(c.sort))return [];
+  if(c.minPrice!==null || c.maxPrice!==null)return suggestions.filter(s=>s.patch && ('maxPrice' in s.patch || 'priceBasis' in s.patch));
+  if(c.portion || c.distanceM!==null || c.meal)return [];
+  return suggestions;
+}
+function localReply(question,data,previous,previousConstraints) {
+  const general='我专门帮你在川大找菜、找店和比较菜单。可以问“望江校内，15 元以内有哪些午餐？”';
+  if(offTopic.test(question))return general;
+  if(new Set(question.match(/望江|江安|华西/g)).size>1)return '本次请先选一个校区，分别检索可避免混用不同食堂的同名菜和标价。';
+  if(/(?:步行|走路|走过去|骑车|开车|坐车|走).{0,6}(?:多久|几分钟|多远)|(?:能不能|能否).{0,10}(?:赶到|到达)/.test(question))return '没有实时路线或出发地资料，无法确认通行时间。请用地图选择实际出发点并查看路线。';
+  if(/(?:[二两三四五六七八九十]|[2-9]|\d{2,})个?人(?:吃|份|一共|合计|共享|总共|一起|用餐)|(?:[二两三四五六七八九十]|[2-9])份.{0,5}(?:一共|合计|总共)/.test(question) && !/人均/.test(question))return '菜单多为单份或称重标价，无法据此确定多人合餐的总价。请补充每人预算或要核对的套餐名。';
+  if(/过敏|无麸质|乳糖不耐|交叉接触|清真认证|严格纯素/.test(question))return noMatch.allergy+' 菜名与分类不足以作保证。';
+  if(/现在(?:还有|有卖|开门|营业|在卖)|(?:今天|今晚|现在|此刻|当餐).{0,15}(?:供应|还卖|有售|能买到|有没有卖|还有|有货|在售|开门|营业|售完|卖完)|售罄|打烊|还在营业|营业时间|实时(?:库存|价格|供应)/.test(question))return noMatch.live+' 可直接联系窗口或门店确认。';
+  if(/怎么(?:搭配|配餐)|如何(?:搭配|配餐)|搭配建议/.test(question)){
+    return '配餐时可以先选主食，再分别核对菜品里的蔬菜和蛋、奶、豆或肉类。告诉我校区、餐段和整餐预算，我可以检索已有套餐。窗口菜的重量与配料需要现场确认。';
+  }
+  if(/热量|千卡|卡路里|大卡|蛋白质含量|营养成分|过敏原/.test(question)){
+    return '菜库没有经核实的营养成分表和可食份量，无法据此报出这份菜的热量或营养数值。请向窗口索取每份重量与配料，包装食品可核对营养成分表。';
+  }
+  if(/人均.{0,8}(?:意思|怎么理解|怎么算)|(?:单价|菜价).{0,10}人均.{0,6}(?:区别|一样)/.test(question)){
+    return '门店人均是消费参考，单品价对应某个菜及计价单位。比较整餐时要确认是否包含主食、配菜，以及称重菜实际取了多少。';
+  }
+  if(/^(?:你好|您好|嗨|hello|hi|那家呢|那道呢)[!！。？?\s]*$/i.test(question))return '';
+  if(!knownFood(question,data) && !(continuing(question)&&(previousConstraints||previous.some(m=>m.role==='user' && knownFood(m.content,data)))))return general;
+  return '';
+}
+
+function compareMenu(question,data,options,siteOrigin) {
+  if(!/对比|比较|哪个(?:更|便宜|实惠|贵)|哪道(?:更|便宜|实惠|贵)|哪个划算|怎么选|区别|价格差|贵多少/.test(question))return null;
+  const candidates=[...new Set(data.catalog.map(row=>row.name).filter(name=>name?.length>=2 && question.includes(name)))].sort((a,b)=>b.length-a.length);
+  const names=candidates.filter(n=>!candidates.some(other=>other!==n && other.includes(n)));
+  if(names.length!==2){
+    if(/(?:和|与|还是|或).{1,18}哪个(?:更|便宜|实惠|贵)/.test(question))return {intent:'compare',answer:'请提供菜单中两道完整的菜名，当前无法核对两份菜的地点和计价单位。'};
+    return null;
+  }
+  const withoutNames=names.reduce((q,n)=>q.replaceAll(n,' '),question)
+    .replace(/(?:想知道|请问|对比|比较|选哪个|哪个|哪道|更|便宜|实惠|划算|贵多少|贵|怎么选|价格差|区别|还是|一下|和|与|还是|或|比|价差|多少|多少钱|价格|好吃)/g,' ');
+  const results=names.map(term=>searchCatalog(withoutNames,data,{...options,limit:10,
+    patch:{...options.patch,terms:[term],dishOnly:true,venueOnly:false}}));
+  const cards=results.map((result,i)=>result.items.find(row=>row.name===names[i])).map(row=>row&&recordCard(row,siteOrigin));
+  if(cards.some(c=>!c))return {answer:'没有找到两道菜在指定条件下的完整记录，暂时无法并排比较。请确认菜名和校区。',intent:'compare'};
+  const [a,b]=cards.map(c=>c.row);
+  const canCompare=a.unit && a.unit===b.unit && ![a,b].some(r=>r.weighted || r.referenceOnly || !Number.isFinite(r.price) || /斤|两$|克$/.test(r.unit));
+  const difference=Number(Math.abs(a.price-b.price).toFixed(2));
+  const summary=canCompare?(difference===0?'两份记录标价相同。':(a.price<b.price?a.name:b.name)+' 每'+a.unit+'的记录标价低 '+difference+' 元。'):
+    '有价格缺失、称重计价或规格不同，不能直接比较总价。';
+  const lines=cards.map((c,i)=>c.title+'\n'+c.detail+' ['+(i+1)+']');
+  const items=cards.map(c=>({...c.row,sourceUrl:c.url,evidence:c.detail}));
+  const sources=cards.map(c=>({title:c.title,label:c.title,url:c.url,detail:c.detail}));
+  return {intent:'compare',sources,items,total:2,summary,answer:[...lines,summary+' 当餐供应与价格请以现场为准。'].join('\n\n')};
+}
+
+async function searchWithEvidence({prompt,siteOrigin='',history=[],env={},catalog=[],places=[],verified=[],foodIndex={},campus=null,filters=null,previousConstraints=null,webSearch=true,thinking=false,favorites=[],preferredTags=[],signal,onProgress=()=>{},allowLongPrompt=false,onUsage,onProviderStart}) {
+  let key=env.DEEPSEEK_API_KEY?.trim();
+  const maxLength=allowLongPrompt?8000:1200;
+  if (typeof prompt==='string' && prompt.trim().length>maxLength) throw failure(400,'每条问题请控制在 '+maxLength+' 字以内。');
+  const question=short(prompt,maxLength).normalize('NFKC');
   if (!question) throw failure(400,'请输入想找的餐饮或菜品。');
   const previous=list(history).slice(-6).filter(v=>v && ['user','assistant'].includes(v.role))
-    .map(v=>({role:v.role,content:short(v.content,330)})).filter(v=>v.content);
-  const timeout=AbortSignal.timeout(47000);
+    .map(v=>({role:v.role,content:short(v.content,330)})).filter(v=>v.content && !offTopic.test(v.content));
+  const dataset=foodData(catalog,places,verified,foodIndex);
+  const base={provider:'local',model:'大川小食 · 本地菜库',scope:'food',intent:'search',fallback:false,thinking:thinking===true,sources:[],items:[],total:0,summary:'',processSummary:[],
+    constraints:{},filters:[],labels:[],suggestions:[],engineVersion:'food-agent-2.0',dataVersion:String(foodIndex?.version||'survey-and-verified-sources'),webSearchStatus:webSearch===false?'disabled':'not_requested'};
+  const adjustment=question==='调整筛选' && !!filters;
+  if(adjustment){key='';webSearch=false;base.intent='filter';base.webSearchStatus='disabled';}
+  const reply=adjustment?'':localReply(question,dataset,previous,previousConstraints);
+  if(reply)return {...base,answer:reply,intent:reply.startsWith('我专门')?'guide':'food-info'};
+  if(question.length>1200)return {...base,intent:'clarify',answer:'为准确识别每项限制，请把本轮选餐需求精简到 1200 字以内。'};
+  const comparison=compareMenu(question,dataset,{campus,patch:filters,favorites,preferredTags},siteOrigin);
+  if(comparison)return {...base,...comparison,processSummary:thinking&&comparison.items?['已核对两条菜单记录的地点、标价和单位。']:[]};
+  if(key)Object.assign(base,{provider:'deepseek',model:'deepseek-flash'});
+  const deadline=key?AbortSignal.timeout(thinking?39000:21000):null;
+  const timeout=key && signal?AbortSignal.any([signal,deadline]):deadline;
   const ui={campus,filters};
-  const plan=await modelJSON(planInstruction,{previous,question,ui},key,timeout,thinking?1800:450,thinking===true);
-  const base={provider:'deepseek',model:'deepseek-flash',thinking:thinking===true,sources:[],items:[],total:0,summary:'',
-    constraints:{},filters:[],labels:[],suggestions:[],engineVersion:'deepseek-food-search-v1',dataVersion:'survey-and-verified-sources',webSearchStatus:webSearch===false?'disabled':'not_requested'};
-  if (plan.mode==='welcome') return {...base,answer:'你好！想在川大附近吃点什么？可以告诉我校区、口味和预算。'};
-  if (plan.mode==='clarify') return {...base,answer:'你指的是哪家店、哪道菜或哪个校区？我可以接着帮你查。'};
+  if(key && thinking)onProgress('thinking');
+  const usage={};
+  const reportUsage=update=>{
+    for(const field of ['prompt_tokens','completion_tokens','prompt_cache_hit_tokens']){
+      if(Number.isSafeInteger(update[field]) && update[field]>=0)usage[field]=(usage[field]||0)+update[field];
+    }
+    onUsage?.(usage);
+  };
+  if(key)onProviderStart?.();
+  const plan=key?await modelJSON(planInstruction,{previous,question,ui},key,timeout,thinking?1800:450,thinking===true,reportUsage):
+    {mode:/^(你好|您好|嗨|hello|hi)[!！。？?\s]*$/i.test(question)?'welcome':/^(那家|那道|这家|这道)呢?[？?]?$/.test(question)?'clarify':'search',
+      terms:localTerms(question)||'推荐',webQuery:question,followup:continuing(question),limit:3,city:'成都'};
+  if (plan.mode==='welcome') return {...base,intent:'guide',answer:'你好！想在川大附近吃点什么？可以告诉我校区、口味和预算。',
+    processSummary:base.thinking?['本轮给出了餐饮提问提示，尚未检索菜单或网页。']:[]};
+  if (plan.mode==='clarify') return {...base,intent:'clarify',answer:'你指的是哪家店、哪道菜或哪个校区？我可以接着帮你查。',
+    processSummary:base.thinking?['还需要明确要查的门店、菜品或校区，尚未检索菜单或网页。']:[]};
   if (plan.mode!=='search' || !short(plan.terms,200) || !short(plan.webQuery,128)) throw failure(502,'DeepSeek 未能解析检索条件，请重试。');
   const city=short(plan.city,24).replace(/市$/,'');
   const elsewhere=city && city!=='成都' && (question.includes(city) || plan.followup===true && previous.some(m=>m.role==='user' && m.content.includes(city)));
-  const data=elsewhere ? {catalog:[],places:[]} : {catalog:list(catalog),places:[...verifiedPlaces(verified),...mappedPlaces(places)]};
-  const observed=constraintsFor(question,previous,plan,data,previousConstraints);
+  const data=elsewhere ? {catalog:[],places:[]} : dataset;
+  const observed=adjustment?{...previousConstraints}:constraintsFor(question,previous,plan,data,previousConstraints);
   // Explicit locations such as city malls override the campus selector even if the model repeats the default.
   const namedCampus=question.match(/望江|华西|江安/)?.[0];
-  const hasPlace=observed.place || observed.area || /来福士|春熙路|太古里|天府广场|不限校区|所有校区|全部校区/.test(question);
+  // Identical canteen names occur on different campuses. A venue name must
+  // not silently clear the selected campus for a campus-scoped directory entry.
+  const campusVenue=observed.place && list(foodIndex?.sites).some(site=>
+    site.scope==='校内' && (site.name===observed.place || list(site.aliases).includes(observed.place)));
+  const hasPlace=(!campusVenue && (observed.place || observed.area)) || /来福士|春熙路|太古里|天府广场|不限校区|所有校区|全部校区/.test(question);
+  if(campusVenue && !hasPlace && !elsewhere && !observed.campus && campus)observed.campus=namedCampus||campus;
   const initialCampus=namedCampus || (elsewhere || hasPlace ? null : campus);
-  if (elsewhere || hasPlace && !namedCampus) observed.campus=null;
-  const result=searchCatalog(searchTerms(plan.terms),data,{limit:30,campus:initialCampus,patch:{...observed,...filters},favorites,preferredTags});
+  if (!adjustment && (elsewhere || hasPlace && !namedCampus && !observed.campus)) observed.campus=null;
+  const result=searchCatalog(adjustment?'':searchTerms(plan.terms),data,{limit:30,campus:initialCampus,patch:{...observed,...filters},favorites,preferredTags});
   const view={constraints:result.constraints,filters:result.filters,labels:result.labels,suggestions:result.suggestions,
-    engineVersion:result.engineVersion,dataVersion:result.dataVersion};
+    engineVersion:base.engineVersion,dataVersion:String(foodIndex?.version||result.dataVersion)};
   if (!elsewhere) {
     const comparison=branchBudgetAnswer(question,verified,result.constraints);
-    if (comparison && !Object.keys(filters||{}).length) return {...base,...view,...comparison};
+    if (comparison && !Object.keys(filters||{}).length) return {...base,...view,...comparison,
+      processSummary:base.thinking?[publicFilterSummary(result.constraints),'已核对指定分店的 1 条人均消费记录，记录为约 '+comparison.items[0].perCapita+' 元。',comparison.summary,'本轮使用已收录的分店来源，未发起联网检索。'].filter(Boolean):[]};
   }
-  const local=result.items.map(recordCard).filter(Boolean);
+  const {terms,groups,venueOnly}=result.constraints;
+  // A named dish and a composite dish containing its name can have different recipes and units.
+  const exactDish=!venueOnly && terms.length===1 && terms[0].length>=3 && !groups.length
+    && data.catalog.some(r=>identity(r.name)===identity(terms[0])) ? identity(terms[0]) : '';
+  const rotate=/换一批|换几个|换一个|其他的|别的选择|再推荐|再来(?:一|几)/.test(question);
+  const shown=rotate?previous.filter(t=>t.role==='assistant').map(t=>t.content).join('\n'):'';
+  const local=result.items.filter(row=>!exactDish || row.type==='dish' && identity(row.name)===exactDish)
+    .filter(row=>result.constraints.sort!=='distance' || Number.isFinite(row.distanceM) && row.distanceKind)
+    .filter(row=>!['price','priceDesc'].includes(result.constraints.sort) || Number.isFinite(row.price) && row.unit && !row.weighted)
+    .map(row=>recordCard(row,siteOrigin)).filter(card=>card && !shown.includes(card.title));
+  if(result.constraints.unsupported.length || result.constraints.fitness) {
+    const missing=lackOfEvidence(result.constraints,'');
+    return {...base,...view,answer:missing||result.summary,suggestions:safeSuggestions(result.constraints,result.suggestions),
+      processSummary:thinking?[publicFilterSummary(result.constraints),missing].filter(Boolean):[]};
+  }
   // Trim web I/O separately to leave time for the model to compare the records.
-  let web=[],webSearchStatus=webSearch===false?'disabled':'ok';
-  if (webSearch!==false) {
+  let web=[],webSearchStatus=webSearch===false?'disabled':key?'ok':'unavailable';
+  if (key && webSearch!==false) {
+    onProgress('searching');
     const webController=new AbortController();
     const abortWeb=()=>webController.abort();
     const timer=setTimeout(abortWeb,9500);
@@ -292,7 +479,8 @@ export async function answerFoodSearch({prompt,history=[],env={},catalog=[],plac
       ...(matchCount?{preferredTagCount:matchCount}:{})};
   }
   for (const [i,c] of web.entries()) evidence['W'+(i+1)]={title:c.title,raw:c.raw,date:c.date};
-  const selected=await modelJSON(selectInstruction,{question,previous,terms:plan.terms,constraints:result.labels,interfaceChanges:filters,evidence},key,timeout,750);
+  onProgress('answering');
+  const selected=key?await modelJSON(selectInstruction,{question,previous,terms:plan.terms,constraints:result.labels,interfaceChanges:filters,evidence},key,timeout,750,false,reportUsage):{picks:local.map((_,i)=>({id:'L'+(i+1)})),missing:''};
   if (!Array.isArray(selected.picks)) throw failure(502,'DeepSeek 未能完成来源核对，请重试。');
   const lines=[],sources=[],items=[],dedupe=new Set();
   const userLimit=selectionRequest(question)?.count ?? (Number.isInteger(plan.limit)?Math.min(5,Math.max(1,plan.limit)):3);
@@ -304,9 +492,9 @@ export async function answerFoodSearch({prompt,history=[],env={},catalog=[],plac
     if (!card) continue;
     const detail=isLocal?card.detail:webEvidence(card,pick,result.constraints,elsewhere?city:'成都');
     const title=isLocal?card.title:short(pick.name,90);
-    if (!detail || dedupe.has(identity(title))) continue;
+    if (!detail || dedupe.has(identity(title)) || !isLocal && exactDish && identity(title)!==exactDish) continue;
     dedupe.add(identity(title));
-    const sourceTitle=isLocal && card.survey ? '实地菜单 · '+card.title : card.title;
+    const sourceTitle=isLocal && card.survey ? (card.row.referenceOnly?'历史收录 · ':'实地菜单 · ')+card.title : card.title;
     if (isLocal) {
       items.push({...card.row,sourceUrl:card.url,evidence:detail});
     } else {
@@ -319,8 +507,50 @@ export async function answerFoodSearch({prompt,history=[],env={},catalog=[],plac
     lines.push(isLocal ? title+'\n'+detail+' ['+sources.length+']' : title+'\n网页摘录：“'+detail+'” ['+sources.length+']');
     if (lines.length>=userLimit) break;
   }
-  if (!lines.length) lines.push('目前查到的资料里，没有能核实符合全部条件的结果。'+lackOfEvidence(result.constraints,selected.missing));
+  const missing=items.length?'':rotate && shown && !local.length?'暂时没有更多符合条件的记录。':
+    lackOfEvidence(result.constraints,selected.missing);
+  if (!lines.length) lines.push('目前查到的资料里，没有能核实符合全部条件的结果。'+missing);
+  else lines.push('以上为收录资料，当餐供应和实际价格以现场为准。');
+  if(items.length && selectionRequest(question)?.count>items.length)lines.push('仅找到 '+items.length+' 项有依据的结果。');
+  if(!items.length)view.suggestions=safeSuggestions(result.constraints,result.suggestions);
   if (webSearchStatus==='unavailable') lines.push('本次联网检索暂不可用，本轮核对范围为已收录资料。');
+  const processSummary=[];
+  if (base.thinking) {
+    const criteria=publicFilterSummary(result.constraints);
+    if (criteria) processSummary.push(criteria);
+    processSummary.push('已收录资料中有 '+local.length+' 条候选进入本轮核对。');
+    processSummary.push(webSearchStatus==='disabled'?'本轮已关闭联网检索。':
+      webSearchStatus==='unavailable'?'联网检索未能完成，本轮只核对了已收录资料。':'联网检索返回 '+web.length+' 个带原文的网页候选。');
+    processSummary.push(items.length?'有 '+items.length+' 项通过核对并附上来源。':
+      '没有能核实符合全部条件的结果。'+missing);
+  }
   return {...base,...view,answer:lines.join('\n\n'),sources,items,total:items.length,
-    summary:items.length?'DeepSeek 选出 '+items.length+' 项有来源的结果。':lines.join(' '),webSearchStatus};
+    summary:items.length?'选出 '+items.length+' 项有来源的结果。':lines.join(' '),webSearchStatus,processSummary};
+}
+
+
+// A network error is explicitly disclosed. Validation, storage, admission and cancellation are
+// outside the provider fallback path. No synthetic reasoning or generated prices are returned.
+export async function answerFoodSearch(options) {
+  const {signal,env}=options;
+  const cancelled=()=>{if(signal?.aborted)throw Object.assign(failure(408,'本次请求已中止。'),{code:'deepseek_aborted'});};
+  cancelled();
+  const configured=!!env?.DEEPSEEK_API_KEY?.trim();
+  let output;
+  try {
+    output=await searchWithEvidence(options);
+  } catch(e) {
+    cancelled();
+    if(!configured || ![429,502,504].includes(e?.status))throw e;
+    const code=({400:'deepseek_request',401:'deepseek_auth',402:'deepseek_balance',403:'deepseek_auth',
+      422:'deepseek_request',429:'deepseek_rate',504:'deepseek_timeout'})[e.providerStatus] ||
+      (e.status===504?'deepseek_timeout':e.providerStatus?'deepseek_upstream':'deepseek_response');
+    options.onProviderFailure?.(code);
+    output=await searchWithEvidence({...options,env:{}});
+  }
+  cancelled();
+  const fallback=output.provider==='local' && output.intent==='search';
+  const notice=fallback?(configured?'云端选餐暂不可用，已切换到本地菜库。':'本轮使用本地菜库，未调用云端模型。'):'';
+  return {...output,fallback,answer:notice?notice+'\n\n'+output.answer:output.answer,searchRequested:options.webSearch!==false,
+    webSearched:output.webSearchStatus==='ok',searchCount:output.webSearchStatus==='ok'?1:0,fetchCount:0};
 }
