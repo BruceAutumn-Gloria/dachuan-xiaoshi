@@ -10,20 +10,33 @@
 | [GitHub Pages 前端预览](https://bruceautumn-gloria.github.io/dachuan-xiaoshi/) | 网页预览，正式 AI 服务请使用腾讯云用户站 |
 | [团队注册](https://sensible-skink-d3gg805bw0f8e108e-1555838367.ap-shanghai.app.tcloudbase.com/auth?next=%2Fadmin&mode=signup) · [后台登录](https://sensible-skink-d3gg805bw0f8e108e-1555838367.ap-shanghai.app.tcloudbase.com/admin) | 申请大川小食运营后台访问权限 |
 
+## 2026 年 12 月 · 三校区选餐与社区版
+
+- 三校区合计 1,050 条菜品与点位记录。望江 910、华西 86、江安 54。现场记录保留原始价签与计量单位，资料线索需复核，地图中另保留两家原有校内餐厅。完整性按已归档点位计算。
+- 选餐支持 16 个品类、地点、餐期、整餐预算和最多三道对比。小食 AI 识别需求，检索菜库并按出处返回结果。云端 DeepSeek 用于解析与选择，离线模式运行本地检索。
+- 广场支持按校区、话题和菜品关联的文字发帖、评论、点赞、收藏与举报。私聊支持申请、接收、拒绝、收件设置、已读、拉黑和举报。消息通过轮询刷新。
+- 我的页面可管理口味、个人地图、收藏、足迹和消息。后台汇总社区统计。新版前端已停止自动提交搜索样本，云端 AI 对话保留原有历史和运营查看能力。此次没有训练模型。
+
 ## 源码与测试
 
-下载[完整生产源码包](https://github.com/BruceAutumn-Gloria/dachuan-xiaoshi/raw/refs/heads/main/dachuan-public-source.tar.gz)，解压后进入 `source/`。包内包含 Web 前端、高德交互、腾讯云 HTTP 后端、PostgreSQL 迁移、DeepSeek API 集成、本地检索及推荐、训练程序、测试、部署工具和 Android 包装器源码。DeepSeek 服务通过官方 API 调用。线上密钥、签名证书和用户数据由各自环境保管。
+开发以 [完整可编辑源码](dachuan-public-source.tar.gz) 内的 source 目录 为准。提交到 main 后，GitHub Actions 测试服务端与静态站后发布 [Pages 预览](https://bruceautumn-gloria.github.io/dachuan-xiaoshi/)。静态站只读公开资料和本机状态。账号、动态、私聊、云端对话及管理后台使用腾讯云同源站点。GitHub 发布不会自动改动生产库或云函数。
 
-使用 Node.js 24、npm 和 Python 3。安装依赖后可以本地运行和测试。
+使用 Node.js 24、npm 和 Python 3。
 
 ```sh
-npm ci
-npm run build
+tar -xzf dachuan-public-source.tar.gz
+cd source
+npm ci --ignore-scripts
+npm run pages
 npm test
 npm start
 ```
 
-开发站默认在 http://127.0.0.1:3000 。配置名见包内 `.env.example`。云端部署步骤见 `DEPLOY-CLOUDBASE.md`，云端发布可使用仓库中的 `dachuan-cloudbase-full.zip` 和适用的数据库迁移 SQL。[100 题搜索验证](https://bruceautumn-gloria.github.io/dachuan-xiaoshi/checks/search-benchmark/)可查看本地搜索行为。
+本地站点为 http://127.0.0.1:3000 。连接 PostgreSQL 的集成测试只在临时测试库上运行。单文件预览可在安装 esbuild 后使用 `npm run preview:single` 生成。
+
+## 腾讯云更新
+
+按 [CloudBase 部署与回滚](DEPLOY-CLOUDBASE.md) 操作。已有环境先留存当前函数和数据库备份，运行 [增量迁移](dachuan-cloudbase-upgrade-community.sql)，再将 [V2 HTTP 函数包](dachuan-cloudbase-full.zip) 上传到原函数。保留原有域名、路由和私密配置。全新初始化 SQL 仅用于空库。旧版迁移、dachuan-cn-source.tar.gz 及 dachuan-cloudbase-source.tar.gz 供历史版本追溯。最新源码使用 dachuan-public-source.tar.gz。
 
 ## 共创
 
