@@ -39,6 +39,14 @@ jobs:
           node --check public/v2/search-ui.js
           node --check public/v2/deepseek-window.js
           node public/checks/search-benchmark/run.mjs --check
+      - name: Build and verify the current campus frontend
+        run: |
+          staging="$RUNNER_TEMP/dachuan-current"
+          mkdir -p "$staging"
+          tar -xzf dachuan-public-source.tar.gz -C "$staging"
+          (cd "$staging/source" && npm run pages && npm test)
+          cp -a "$staging/source/dist/pages/." public/
+          node -e 'const fs = require("node:fs"); const a = JSON.parse(fs.readFileSync("public/v2/data/catalog.json")); const b = JSON.parse(fs.readFileSync("public/v2/data/food-index.json")); for (const item of [...a, ...b.items]) { if (!item.photo.endsWith(".svg") || !fs.existsSync("public/" + item.photo)) throw Error(item.id); }'
       - uses: actions/upload-pages-artifact@v4
         with:
           path: public
